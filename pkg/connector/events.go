@@ -222,6 +222,71 @@ func (evt *FBEditEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal
 	}, nil
 }
 
+type FBDeleteAsEditEvent struct {
+	MessageID    string
+	OriginalText string
+	orig         *database.Message
+	m            *MetaClient
+}
+
+var (
+	_ bridgev2.RemoteEdit = (*FBDeleteAsEditEvent)(nil)
+)
+
+func (evt *FBDeleteAsEditEvent) GetType() bridgev2.RemoteEventType {
+	return bridgev2.RemoteEventEdit
+}
+
+func (evt *FBDeleteAsEditEvent) GetPortalKey() networkid.PortalKey {
+	return evt.orig.Room
+}
+
+func (evt *FBDeleteAsEditEvent) AddLogContext(c zerolog.Context) zerolog.Context {
+	return c.Str("message_id", evt.MessageID)
+}
+
+func (evt *FBDeleteAsEditEvent) GetSender() bridgev2.EventSender {
+	return bridgev2.EventSender{
+		IsFromMe:    networkid.UserLoginID(evt.orig.SenderID) == evt.m.UserLogin.ID,
+		SenderLogin: networkid.UserLoginID(evt.orig.SenderID),
+		Sender:      evt.orig.SenderID,
+	}
+}
+
+func (evt *FBDeleteAsEditEvent) ShouldCreatePortal() bool {
+	return false
+}
+
+func (evt *FBDeleteAsEditEvent) GetTargetMessage() networkid.MessageID {
+	return metaid.MakeFBMessageID(evt.MessageID)
+}
+
+func (evt *FBDeleteAsEditEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+	if len(existing) == 0 {
+		return nil, fmt.Errorf("no existing message found")
+	}
+	body := "[deleted message]"
+	formattedBody := `<del>[deleted message]</del>`
+	if evt.OriginalText != "" {
+		body = "[deleted] " + evt.OriginalText
+		formattedBody = fmt.Sprintf(`<del>%s</del>`, evt.OriginalText)
+	}
+	return &bridgev2.ConvertedEdit{
+		ModifiedParts: []*bridgev2.ConvertedEditPart{
+			{
+				Part: existing[0],
+				Type: event.EventMessage,
+				Content: &event.MessageEventContent{
+					MsgType:       event.MsgText,
+					Body:          body,
+					Format:        event.FormatHTML,
+					FormattedBody: formattedBody,
+				},
+			},
+		},
+	}, nil
+}
+
 type EnsureWAChatStateEvent struct {
 	JID types.JID
 	m   *MetaClient

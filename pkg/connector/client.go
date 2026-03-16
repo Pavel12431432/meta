@@ -44,7 +44,8 @@ type MetaClient struct {
 	connectLock         sync.Mutex
 	stopConnectAttempt  atomic.Pointer[context.CancelFunc]
 
-	editChannels *exsync.Map[string, chan *FBEditEvent]
+	editChannels    *exsync.Map[string, chan *FBEditEvent]
+	messageTextCache *exsync.Map[string, string]
 
 	connectBackgroundEvt           chan connectBackgroundEvent
 	connectBackgroundWAOfflineSync *exsync.Event
@@ -95,6 +96,7 @@ func (m *MetaConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 		igUserIDsReverse:  map[int64]string{},
 	}
 	c.editChannels = exsync.NewMap[string, chan *FBEditEvent]()
+	c.messageTextCache = exsync.NewMap[string, string]()
 	login.Client = c
 	return nil
 }

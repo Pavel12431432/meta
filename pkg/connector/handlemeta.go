@@ -503,7 +503,22 @@ func wrapMessageDelete(portal networkid.PortalKey, uncertain bool, messageID str
 }
 
 func (m *MetaClient) handleDeleteMessage(tk handlerParams, msg *table.LSDeleteMessage) bridgev2.RemoteEvent {
-	return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	msgID := metaid.MakeFBMessageID(msg.MessageId)
+	originalMsg, err := m.Main.Bridge.DB.Message.GetFirstPartByID(tk.ctx, m.UserLogin.ID, msgID)
+	if err != nil {
+		zerolog.Ctx(tk.ctx).Err(err).Str("message_id", msg.MessageId).Msg("Failed to get delete target message")
+		return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	} else if originalMsg == nil {
+		zerolog.Ctx(tk.ctx).Warn().Str("message_id", msg.MessageId).Msg("Delete target message not found")
+		return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	}
+	cachedText, _ := m.messageTextCache.Pop(msg.MessageId)
+	return &FBDeleteAsEditEvent{
+		MessageID:    msg.MessageId,
+		OriginalText: cachedText,
+		orig:         originalMsg,
+		m:            m,
+	}
 }
 
 func (m *MetaClient) handleDeleteThenInsertMessage(tk handlerParams, msg *table.LSDeleteThenInsertMessage) bridgev2.RemoteEvent {
@@ -514,7 +529,22 @@ func (m *MetaClient) handleDeleteThenInsertMessage(tk handlerParams, msg *table.
 			Msg("Got unexpected non-unsend DeleteThenInsertMessage command")
 		return nil
 	}
-	return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	msgID := metaid.MakeFBMessageID(msg.MessageId)
+	originalMsg, err := m.Main.Bridge.DB.Message.GetFirstPartByID(tk.ctx, m.UserLogin.ID, msgID)
+	if err != nil {
+		zerolog.Ctx(tk.ctx).Err(err).Str("message_id", msg.MessageId).Msg("Failed to get delete target message")
+		return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	} else if originalMsg == nil {
+		zerolog.Ctx(tk.ctx).Warn().Str("message_id", msg.MessageId).Msg("Delete target message not found")
+		return wrapMessageDelete(tk.Portal, tk.UncertainReceiver, msg.MessageId)
+	}
+	cachedText, _ := m.messageTextCache.Pop(msg.MessageId)
+	return &FBDeleteAsEditEvent{
+		MessageID:    msg.MessageId,
+		OriginalText: cachedText,
+		orig:         originalMsg,
+		m:            m,
+	}
 }
 
 func (m *MetaClient) handleDeleteThreadKey(tk handlerParams, threadKey int64, onlyForMe bool) bridgev2.RemoteEvent {
@@ -710,6 +740,9 @@ func (m *MetaClient) handleSubthread(ctx context.Context, msg *table.WrappedMess
 func (m *MetaClient) handleMessageInsert(tk handlerParams, msg *table.WrappedMessage) bridgev2.RemoteEvent {
 	m.handleSubthread(tk.ctx, msg)
 	msg.ThreadID = tk.ThreadMsgID
+	if msg.Text != "" {
+		m.messageTextCache.Set(msg.MessageId, msg.Text)
+	}
 	return &FBMessageEvent{
 		WrappedMessage:    msg,
 		portalKey:         tk.Portal,

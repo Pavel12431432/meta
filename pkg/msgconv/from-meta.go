@@ -29,6 +29,8 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -185,16 +187,66 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		if len(urlPreviews) > 0 {
 			content.BeeperLinkPreviews = make([]*event.BeeperLinkPreview, len(urlPreviews))
-			previewLinks := make([]string, len(urlPreviews))
+			previewLinks := make([]string, 0, len(urlPreviews))
+			downloadedTikToks := map[int]bool{}
 			for i, preview := range urlPreviews {
 				partID := networkid.PartID(fmt.Sprintf("beeper_link_preview_%d", i))
 				ctx := context.WithValue(ctx, contextKeyPartID, partID)
 				content.BeeperLinkPreviews[i] = mc.urlPreviewToBeeper(ctx, preview)
-				previewLinks[i] = content.BeeperLinkPreviews[i].CanonicalURL
 				importantPartIDs = append(importantPartIDs, partID)
+
+				// If this is a TikTok link, download and add the video as an extra part
+				previewURL := content.BeeperLinkPreviews[i].CanonicalURL
+				if isTikTokURL(previewURL) {
+					log := zerolog.Ctx(ctx)
+					log.Debug().Str("tiktok_url", previewURL).Msg("Downloading TikTok video from URL preview")
+					result, err := mc.downloadWithYTDLP(ctx, previewURL)
+					if err != nil {
+						log.Err(err).Str("tiktok_url", previewURL).Msg("Failed to download TikTok video")
+					} else {
+						tiktokPartID := networkid.PartID(fmt.Sprintf("tiktok_video_%d", i))
+						tiktokCtx := context.WithValue(ctx, contextKeyPartID, tiktokPartID)
+						tiktokPortal := tiktokCtx.Value(contextKeyPortal).(*bridgev2.Portal)
+						tiktokIntent := tiktokCtx.Value(contextKeyIntent).(bridgev2.MatrixAPI)
+						mxc, file, uploadErr := tiktokIntent.UploadMedia(tiktokCtx, tiktokPortal.MXID, result.Data, "tiktok.mp4", result.MimeType)
+						if uploadErr != nil {
+							log.Err(uploadErr).Msg("Failed to upload TikTok video")
+						} else {
+							tiktokContent := &event.MessageEventContent{
+								MsgType: event.MsgVideo,
+								Body:    "tiktok.mp4",
+								URL:     mxc,
+								Info: &event.FileInfo{
+									MimeType: result.MimeType,
+									Size:     len(result.Data),
+								},
+								File: file,
+							}
+							tiktokCaption := result.Description
+							tiktokUploader := result.Uploader
+							if tiktokUploader == "" {
+								tiktokUploader = "TikTok"
+							}
+							addPostCaptionWithLink(tiktokContent, tiktokCaption, tiktokUploader, previewURL, "tiktok")
+							cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
+								ID:      tiktokPartID,
+								Type:    event.EventMessage,
+								Content: tiktokContent,
+								Extra: map[string]any{
+									"external_url": previewURL,
+								},
+							})
+							importantPartIDs = append(importantPartIDs, tiktokPartID)
+							downloadedTikToks[i] = true
+						}
+					}
+				}
+				if !downloadedTikToks[i] {
+					previewLinks = append(previewLinks, previewURL)
+				}
 			}
 			// TODO do more fancy detection of whether the link is in the body?
-			if len(content.Body) == 0 {
+			if len(content.Body) == 0 && len(previewLinks) > 0 {
 				content.Body = strings.Join(previewLinks, "\n")
 			}
 		}
@@ -225,17 +277,20 @@ func (mc *MessageConverter) ToMatrix(
 			}
 		}
 
-		cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
-			Type:    event.EventMessage,
-			Content: content,
-			Extra:   extra,
-			// These duplicate information about people joining and leaving a room,
-			// which would generally be rendered already by a Matrix client. There may
-			// be other "admin" messages that are important, but there is no structured
-			// data from Meta about what kind of message it is, so we can't really tell.
-			// Drop them all for now.
-			DontBridge: msg.IsAdminMessage,
-		})
+		// Only add the text part if there's actual content to show
+		if content.Body != "" || hasRelationSnippet {
+			cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
+				Type:    event.EventMessage,
+				Content: content,
+				Extra:   extra,
+				// These duplicate information about people joining and leaving a room,
+				// which would generally be rendered already by a Matrix client. There may
+				// be other "admin" messages that are important, but there is no structured
+				// data from Meta about what kind of message it is, so we can't really tell.
+				// Drop them all for now.
+				DontBridge: msg.IsAdminMessage,
+			})
+		}
 	}
 	if len(cm.Parts) == 0 {
 		cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
@@ -512,6 +567,24 @@ func removeLPHP(addr string) string {
 	return addr
 }
 
+func addPostCaptionWithLink(content *event.MessageEventContent, caption, username, externalURL, linkLabel string) {
+	if linkLabel == "" {
+		linkLabel = "link"
+	}
+	if content.FileName == "" {
+		content.FileName = content.Body
+	}
+	if caption == "" {
+		content.Body = fmt.Sprintf("@%s (%s)", username, externalURL)
+		content.Format = event.FormatHTML
+		content.FormattedBody = fmt.Sprintf(`<blockquote><em>@%s (<a href="%s">%s</a>)</em></blockquote>`, html.EscapeString(username), externalURL, linkLabel)
+		return
+	}
+	content.Body = fmt.Sprintf("%s\n— @%s (%s)", caption, username, externalURL)
+	content.Format = event.FormatHTML
+	content.FormattedBody = fmt.Sprintf(`<blockquote><em>%s<br>— @%s (<a href="%s">%s</a>)</em></blockquote>`, html.EscapeString(caption), html.EscapeString(username), externalURL, linkLabel)
+}
+
 func addExternalURLCaption(content *event.MessageEventContent, externalURL string) {
 	if content.FileName == "" {
 		content.FileName = content.Body
@@ -523,6 +596,91 @@ func addExternalURLCaption(content *event.MessageEventContent, externalURL strin
 		content.Body = fmt.Sprintf("%s\n\n%s", content.Body, externalURL)
 		content.FormattedBody = fmt.Sprintf(`%s<br><br><a href="%s">%s</a>`, content.FormattedBody, externalURL, externalURL)
 	}
+}
+
+var tiktokURLRegex = regexp.MustCompile(`https?://(?:(?:www|vm|vt)\.)?tiktok\.com/\S+`)
+
+func isTikTokURL(u string) bool {
+	return tiktokURLRegex.MatchString(u)
+}
+
+
+type ytDLPResult struct {
+	Data        []byte
+	MimeType    string
+	Description string
+	Uploader    string
+}
+
+func (mc *MessageConverter) downloadWithYTDLP(ctx context.Context, videoURL string) (*ytDLPResult, error) {
+	log := zerolog.Ctx(ctx)
+	tmpDir, err := os.MkdirTemp("", "ytdlp-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	outTemplate := filepath.Join(tmpDir, "video.%(ext)s")
+	infoPath := filepath.Join(tmpDir, "video.info.json")
+	cmd := exec.CommandContext(ctx, "/home/pavel/claude/yt-dlp",
+		"--no-playlist",
+		"--max-filesize", "50m",
+		"--cookies", "/home/pavel/claude/tiktok-cookies.txt",
+		"-f", "mp4/best[ext=mp4]/best",
+		"--write-info-json",
+		"--no-clean-info-json",
+		"-o", outTemplate,
+		videoURL,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Warn().Err(err).Str("output", string(output)).Msg("yt-dlp failed")
+		return nil, fmt.Errorf("yt-dlp failed: %w", err)
+	}
+
+	// Find the video file (not the .json)
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read temp dir: %w", err)
+	}
+	var videoFile string
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			videoFile = filepath.Join(tmpDir, entry.Name())
+			break
+		}
+	}
+	if videoFile == "" {
+		return nil, fmt.Errorf("no video file from yt-dlp")
+	}
+
+	data, err := os.ReadFile(videoFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read yt-dlp output: %w", err)
+	}
+
+	result := &ytDLPResult{
+		Data:     data,
+		MimeType: "video/mp4",
+	}
+	if strings.HasSuffix(videoFile, ".webm") {
+		result.MimeType = "video/webm"
+	}
+
+	// Parse info JSON for description and uploader
+	infoData, err := os.ReadFile(infoPath)
+	if err == nil {
+		var info struct {
+			Description string `json:"description"`
+			Uploader    string `json:"uploader"`
+		}
+		if json.Unmarshal(infoData, &info) == nil {
+			result.Description = info.Description
+			result.Uploader = info.Uploader
+		}
+	}
+
+	return result, nil
 }
 
 func (mc *MessageConverter) fetchFullXMA(ctx context.Context, att *table.WrappedXMA, minimalConverted *bridgev2.ConvertedMessagePart) *bridgev2.ConvertedMessagePart {
@@ -591,7 +749,31 @@ func (mc *MessageConverter) fetchFullXMA(ctx context.Context, att *table.Wrapped
 			secondConverted.Extra["com.beeper.instagram_item_username"] = targetItem.User.Username
 			if externalURL != "" {
 				secondConverted.Extra["external_url"] = externalURL
-				addExternalURLCaption(secondConverted.Content, externalURL)
+				igLinkLabel := "post"
+				if strings.Contains(externalURL, "/reel/") || strings.HasPrefix(att.CTA.NativeUrl, "instagram://reels_share/") {
+					igLinkLabel = "reel"
+				}
+				caption := targetItem.Caption.Text
+				if caption == "" {
+					caption = att.TitleText
+				}
+				if caption == "" {
+					caption = att.SubtitleText
+				}
+				if caption == "" {
+					log.Warn().
+						Str("title_text", att.TitleText).
+						Str("subtitle_text", att.SubtitleText).
+						Str("header_title", att.HeaderTitle).
+						Str("header_subtitle", att.HeaderSubtitleText).
+						Str("api_caption", targetItem.Caption.Text).
+						Msg("No caption found for post")
+				}
+				username := targetItem.User.Username
+				if username == "" {
+					username = att.HeaderTitle
+				}
+				addPostCaptionWithLink(secondConverted.Content, caption, username, externalURL, igLinkLabel)
 			}
 			secondConverted.Extra["fi.mau.meta.xma_fetch_status"] = "success"
 			return secondConverted
