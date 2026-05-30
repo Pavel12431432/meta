@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/rs/zerolog"
@@ -143,7 +144,18 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		partID := networkid.PartID(fmt.Sprintf("blob_attachment_%d", i))
 		ctx := context.WithValue(ctx, contextKeyPartID, partID)
-		cm.Parts = append(cm.Parts, mc.blobAttachmentToMatrix(ctx, blobAtt, i))
+		converted := mc.blobAttachmentToMatrix(ctx, blobAtt, i)
+		if blobAtt.AttachmentType == table.AttachmentTypeAudio && blobAtt.PlayableUrl != "" {
+			if text := transcribeAudio(ctx, blobAtt.PlayableUrl, blobAtt.PlayableUrlMimeType); text != "" {
+				converted.Content.Body += "\n\n🗣️ " + text
+				converted.Content.Format = event.FormatHTML
+				if converted.Content.FormattedBody == "" {
+					converted.Content.FormattedBody = converted.Content.Body
+				}
+				converted.Content.FormattedBody += fmt.Sprintf(`<br><br><blockquote><em>%s</em></blockquote>`, html.EscapeString(text))
+			}
+		}
+		cm.Parts = append(cm.Parts, converted)
 		importantPartIDs = append(importantPartIDs, partID)
 	}
 	for i, legacyAtt := range msg.Attachments {
@@ -681,6 +693,81 @@ func (mc *MessageConverter) downloadWithYTDLP(ctx context.Context, videoURL stri
 	}
 
 	return result, nil
+}
+
+func transcribeAudio(ctx context.Context, audioURL, mimeType string) string {
+	log := zerolog.Ctx(ctx)
+	tmpDir, err := os.MkdirTemp("", "whisper-*")
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to create temp dir for transcription")
+		return ""
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Download the audio file
+	_, reader, err := DownloadMedia(ctx, mimeType, audioURL, 50*1024*1024)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to download audio for transcription")
+		return ""
+	}
+	defer reader.Close()
+
+	ext := ".ogg"
+	if strings.Contains(mimeType, "mp4") || strings.Contains(mimeType, "m4a") {
+		ext = ".mp4"
+	} else if strings.Contains(mimeType, "wav") {
+		ext = ".wav"
+	} else if strings.Contains(mimeType, "mp3") || strings.Contains(mimeType, "mpeg") {
+		ext = ".mp3"
+	}
+	audioPath := filepath.Join(tmpDir, "audio"+ext)
+	audioFile, err := os.Create(audioPath)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to create audio file for transcription")
+		return ""
+	}
+	if _, err := io.Copy(audioFile, reader); err != nil {
+		audioFile.Close()
+		log.Warn().Err(err).Msg("Failed to write audio file for transcription")
+		return ""
+	}
+	audioFile.Close()
+
+	whisperCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(whisperCtx, "/home/pavel/claude/whisper.cpp/build/bin/whisper-cli",
+		"-m", "/home/pavel/claude/whisper.cpp/models/ggml-tiny.bin",
+		"-l", "auto",
+		"--no-timestamps",
+		"--beam-size", "1",
+		"--best-of", "1",
+		"-f", audioPath,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Warn().Err(err).Str("output", string(output)).Msg("Whisper transcription failed")
+		return ""
+	}
+
+	text := strings.TrimSpace(string(output))
+	// whisper-cli prints some info lines before the transcription
+	// The actual transcription comes after the last empty line or after "whisper_" prefixed lines
+	lines := strings.Split(text, "\n")
+	var transcription []string
+	pastHeader := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !pastHeader {
+			if trimmed == "" || strings.HasPrefix(trimmed, "whisper_") || strings.HasPrefix(trimmed, "system_info") || strings.HasPrefix(trimmed, "main:") {
+				continue
+			}
+			pastHeader = true
+		}
+		if trimmed != "" {
+			transcription = append(transcription, trimmed)
+		}
+	}
+	return strings.Join(transcription, " ")
 }
 
 func (mc *MessageConverter) fetchFullXMA(ctx context.Context, att *table.WrappedXMA, minimalConverted *bridgev2.ConvertedMessagePart) *bridgev2.ConvertedMessagePart {
