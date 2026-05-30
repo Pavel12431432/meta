@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -67,8 +66,7 @@ type Client struct {
 	lsRequests      int
 	graphQLRequests int
 	endpoints       map[string]string
-	taskMutex       *sync.Mutex
-	activeTasks     []int
+	nextTaskID      atomic.Int64
 
 	catRefreshLock         sync.Mutex
 	unnecessaryCATRequests int
@@ -91,11 +89,10 @@ func NewClient(cookies *cookies.Cookies, logger zerolog.Logger, cfg *Config) *Cl
 		lsRequests:            0,
 		graphQLRequests:       1,
 		Platform:              cookies.Platform,
-		activeTasks:           make([]int, 0),
-		taskMutex:             &sync.Mutex{},
 		connectionLoopStopped: exsync.NewEvent(),
 		canSendMessages:       exsync.NewEvent(),
 	}
+	cli.nextTaskID.Store(-1) // start from 0
 	cli.SetHTTP(cfg.ClientSettings)
 	cli.connectionLoopStopped.Set()
 	if DisableTLSVerification {
@@ -221,6 +218,7 @@ func (c *Client) configurePlatformClient() {
 		c.Facebook = &FacebookMethods{client: c}
 	case types.MessengerLite:
 		selectedEndpoints = endpoints.MessengerLiteEndpoints
+		c.Facebook = &FacebookMethods{client: c}
 		c.MessengerLite = &MessengerLiteMethods{client: c}
 	case types.Instagram:
 		selectedEndpoints = endpoints.InstagramEndpoints
@@ -337,7 +335,8 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			if errors.Is(err, CONNECTION_REFUSED_UNAUTHORIZED) ||
 				// TODO server unavailable may mean a challenge state, should be checked somehow
-				errors.Is(err, CONNECTION_REFUSED_SERVER_UNAVAILABLE) {
+				errors.Is(err, CONNECTION_REFUSED_SERVER_UNAVAILABLE) ||
+				errors.Is(err, CONNECTION_REFUSED_UNKNOWN_24) {
 				c.HandleEvent(ctx, &Event_PermanentError{Err: err})
 				return
 			} else if errors.Is(err, CONNECTION_REFUSED_BAD_USERNAME_OR_PASSWORD) && connectionAttempts > 5 {
@@ -483,16 +482,8 @@ func (c *Client) GetCurrentAccount() (types.UserInfo, error) {
 	}
 }
 
-func (c *Client) getTaskID() int {
-	c.taskMutex.Lock()
-	defer c.taskMutex.Unlock()
-	id := 0
-	for slices.Contains[[]int, int](c.activeTasks, id) {
-		id++
-	}
-
-	c.activeTasks = append(c.activeTasks, id)
-	return id
+func (c *Client) getTaskID() int64 {
+	return c.nextTaskID.Add(1)
 }
 
 func (c *Client) WaitUntilCanSendMessages(ctx context.Context, timeout time.Duration) error {
@@ -526,6 +517,7 @@ func (c *Client) FetchMoreThreads(ctx context.Context, syncGroup int64) (*socket
 		return nil, nil, ErrClientIsNil
 	}
 	keyStore := c.syncManager.getSyncGroupKeyStore(syncGroup)
+	zerolog.Ctx(ctx).Debug().Any("key_store", keyStore).Msg("Current key store for thread sync")
 	if keyStore == nil || !keyStore.HasMoreBefore {
 		return nil, nil, nil // No more threads
 	}

@@ -19,7 +19,6 @@ var ExampleConfig string
 type Config struct {
 	RawMode string         `yaml:"mode"`
 	Mode    types.Platform `yaml:"-"`
-	IGE2EE  bool           `yaml:"ig_e2ee"`
 
 	RawAllowedModes []string         `yaml:"allowed_modes"`
 	AllowedModes    []types.Platform `yaml:"-"`
@@ -45,6 +44,7 @@ type Config struct {
 	SendPresenceOnTyping             bool `yaml:"send_presence_on_typing"`
 	ReceiveInstagramTypingIndicators bool `yaml:"receive_instagram_typing_indicators"`
 	DisableViewOnce                  bool `yaml:"disable_view_once"`
+	MarketplaceSpace                 bool `yaml:"marketplace_space"`
 
 	ThreadBackfill ThreadBackfillConfig `yaml:"thread_backfill"`
 }
@@ -85,7 +85,6 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "mode")
 	helper.Copy(up.Bool, "allow_messenger_com_on_fb")
 	helper.Copy(up.List, "allowed_modes")
-	helper.Copy(up.Bool, "ig_e2ee")
 	helper.Copy(up.Str, "displayname_template")
 	helper.Copy(up.Str|up.Null, "proxy")
 	helper.Copy(up.Str|up.Null, "get_proxy_from")
@@ -99,6 +98,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "send_presence_on_typing")
 	helper.Copy(up.Bool, "receive_instagram_typing_indicators")
 	helper.Copy(up.Bool, "disable_view_once")
+	helper.Copy(up.Bool, "marketplace_space")
 	helper.Copy(up.Int, "thread_backfill", "batch_count")
 	helper.Copy(up.Str|up.Int, "thread_backfill", "batch_delay")
 }

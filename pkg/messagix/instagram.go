@@ -6,18 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	imgjpeg "image/jpeg"
+	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/google/go-querystring/query"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
 	"go.mau.fi/mautrix-meta/pkg/messagix/data/responses"
 	"go.mau.fi/mautrix-meta/pkg/messagix/graphql"
+	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
+
+// ErrIGThreadNotFound is returned when a route definition request succeeds
+// but the thread_fbid is missing, indicating the thread no longer exists on Instagram.
+var ErrIGThreadNotFound = errors.New("instagram thread not found")
 
 // specific methods for insta api, not socket related
 type InstagramMethods struct {
@@ -249,7 +260,7 @@ func (ig *InstagramMethods) fetchRouteDefinition(ctx context.Context, threadID s
 	}
 	threadFBID := routeDefResp.Payload.Result.Exports.RootView.Props.ThreadFBID
 	if threadFBID == "" {
-		return "", fmt.Errorf("thread_fbid not found in route definition response for thread %s", threadID)
+		return "", fmt.Errorf("%w in route definition response for thread %s", ErrIGThreadNotFound, threadID)
 	}
 
 	zerolog.Ctx(ctx).Info().
@@ -263,6 +274,11 @@ func (ig *InstagramMethods) fetchRouteDefinition(ctx context.Context, threadID s
 func (ig *InstagramMethods) DeleteThread(ctx context.Context, threadID string) error {
 	id, err := ig.fetchRouteDefinition(ctx, threadID)
 	if err != nil {
+		if errors.Is(err, ErrIGThreadNotFound) {
+			zerolog.Ctx(ctx).Warn().Err(err).Str("thread_id", threadID).
+				Msg("Thread not found on Instagram, assuming already deleted")
+			return nil
+		}
 		return fmt.Errorf("failed to fetch route definition for thread %s: %w", threadID, err)
 	}
 	igVariables := &graphql.IGDeleteThreadGraphQLRequestPayload{
@@ -309,4 +325,234 @@ func (ig *InstagramMethods) EditGroupTitle(ctx context.Context, threadID, newTit
 		return fmt.Errorf("failed to edit group title with bad status code %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func (ig *InstagramMethods) AcceptMessageRequest(ctx context.Context, threadID string) error {
+	threadFBID, err := ig.fetchRouteDefinition(ctx, threadID)
+	if err != nil {
+		return fmt.Errorf("failed to fetch route definition for thread %s: %w", threadID, err)
+	}
+	igVariables := &graphql.IGAcceptMessageRequestGraphQLRequestPayload{
+		ThreadID:           threadFBID,
+		IGInboxFolder:      nil,
+		OfflineThreadingID: strconv.FormatInt(methods.GenerateEpochID(), 10),
+	}
+	resp, respBody, err := ig.client.makeGraphQLRequest(ctx, "IGAcceptMessageRequest", &igVariables)
+	if err != nil {
+		return fmt.Errorf("failed to accept message request for thread %s: %w", threadID, err)
+	}
+	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
+		return fmt.Errorf("failed to accept message request with bad status code %d", resp.StatusCode)
+	}
+
+	var graphqlResp struct {
+		Data struct {
+			AcceptMessageRequest *struct {
+				ID           string `json:"id"`
+				SystemFolder string `json:"system_folder"`
+				Folder       string `json:"folder"`
+			} `json:"ig_direct_accept_message_request"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal(respBody, &graphqlResp); err != nil {
+		return fmt.Errorf("failed to parse accept message request response for thread %s: %w", threadID, err)
+	} else if graphqlResp.Data.AcceptMessageRequest == nil {
+		return fmt.Errorf("accept message request response for thread %s did not contain mutation data", threadID)
+	}
+
+	return nil
+}
+
+func (ig *InstagramMethods) EditGroupAvatar(ctx context.Context, threadID string, avatar []byte) error {
+	detectedType := http.DetectContentType(avatar)
+	if detectedType != "image/jpeg" && detectedType != "image/png" {
+		img, _, err := image.Decode(bytes.NewReader(avatar))
+		if err != nil {
+			return fmt.Errorf("failed to decode avatar image: %w", err)
+		}
+		var buf bytes.Buffer
+		if err = imgjpeg.Encode(&buf, img, nil); err != nil {
+			return fmt.Errorf("failed to encode avatar image as jpeg: %w", err)
+		}
+		avatar = buf.Bytes()
+		detectedType = "image/jpeg"
+	}
+
+	entityID := fmt.Sprintf("%d_0_%d", ig.client.cookies.GetUserID(), methods.GenerateEpochID())
+	reqUrl := ig.client.GetEndpoint("rupload_ig") + entityID
+
+	h := ig.buildAndroidHeaders()
+	h.Set("content-type", "application/octet-stream")
+	h.Set("image_type", "FILE_ATTACHMENT")
+	h.Set("x-entity-name", entityID)
+	h.Set("x-entity-length", strconv.Itoa(len(avatar)))
+	h.Set("x-entity-type", detectedType)
+	h.Set("offset", "0")
+	h.Set("priority", "u=6, i")
+
+	_, respBody, err := ig.client.MakeRequest(ctx, reqUrl, "POST", h, avatar, types.NONE)
+	if err != nil {
+		return fmt.Errorf("failed to upload group avatar: %w", err)
+	}
+
+	var uploadResp RUploadResponse
+	err = json.Unmarshal(respBody, &uploadResp)
+	if err != nil {
+		return fmt.Errorf("failed to unmarshal upload response: %w", err)
+	}
+	if uploadResp.MediaID == 0 {
+		return fmt.Errorf("failed to upload group avatar: no media id received. response: %s", string(respBody))
+	}
+
+	igVariables := &graphql.IGEditGroupAvatarGraphQLRequestPayload{
+		ThreadID:           threadID,
+		OfflineThreadingID: strconv.FormatInt(methods.GenerateEpochID(), 10),
+		AttachmentFBID:     strconv.FormatInt(uploadResp.MediaID, 10),
+	}
+
+	_, err = ig.makeIGraphQLRequest(ctx, "IGUpdateGroupAvatar", "xig_direct_update_thread_image", igVariables)
+	if err != nil {
+		return fmt.Errorf("failed to set group avatar: %w", err)
+	}
+
+	return nil
+}
+
+type igListMessageRequestsResponse struct {
+	Data struct {
+		Mailbox struct {
+			ThreadsByFolder struct {
+				Edges []struct {
+					Node struct {
+						Thread struct {
+							ThreadKey    string `json:"thread_key"`
+							SystemFolder string `json:"system_folder"`
+							IsGroup      bool   `json:"is_group"`
+						} `json:"as_ig_direct_thread"`
+					} `json:"node"`
+				} `json:"edges"`
+			} `json:"threads_by_folder"`
+		} `json:"get_slide_mailbox_for_iris_subscription"`
+	} `json:"data"`
+}
+
+func (ig *InstagramMethods) FetchMessageRequests(ctx context.Context) ([]*table.LSVerifyThreadExists, error) {
+	variables := &graphql.IGListMessageRequestsGraphQLRequestPayload{
+		DeviceIDForIrisSubscription:                  ig.client.configs.BrowserConfigTable.MqttWebDeviceID.ClientID,
+		EnablePendingThreadsList:                     true,
+		IGD30DayAgoTimestampMsRelayProvider:          strconv.FormatInt(time.Now().Add(-30*24*time.Hour).UnixMilli(), 10),
+		IGDPinnedThreadsRenderEnabledGKRelayProvider: true,
+		IGDMaxUnreadMessagesCountRelayProvider:       5,
+		IGDThreadListActionsEnabledGKRelayProvider:   true,
+	}
+	resp, respBody, err := ig.client.makeGraphQLRequest(ctx, "IGListMessageRequests", variables)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch instagram message requests: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("failed to fetch instagram message requests with bad status code %d", resp.StatusCode)
+	}
+
+	var parsed igListMessageRequestsResponse
+	if err = json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse instagram message requests response: %w", err)
+	}
+
+	threads := make([]*table.LSVerifyThreadExists, 0, len(parsed.Data.Mailbox.ThreadsByFolder.Edges))
+	for _, edge := range parsed.Data.Mailbox.ThreadsByFolder.Edges {
+		threadKey, err := strconv.ParseInt(edge.Node.Thread.ThreadKey, 10, 64)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Str("thread_key", edge.Node.Thread.ThreadKey).Msg("Failed to parse pending instagram thread key")
+			continue
+		}
+		threadType := table.ONE_TO_ONE
+		if edge.Node.Thread.IsGroup {
+			threadType = table.GROUP_THREAD
+		}
+		threads = append(threads, &table.LSVerifyThreadExists{
+			ThreadKey:  threadKey,
+			ThreadType: threadType,
+			FolderName: "pending",
+			SyncGroup:  1,
+		})
+	}
+
+	zerolog.Ctx(ctx).Debug().Int("thread_count", len(threads)).Msg("Fetched Instagram message requests")
+	return threads, nil
+}
+
+func (ig *InstagramMethods) RemoveGroupAvatar(ctx context.Context, threadID string) error {
+	igVariables := &graphql.IGEditGroupAvatarGraphQLRequestPayload{
+		ThreadID:           threadID,
+		OfflineThreadingID: strconv.FormatInt(methods.GenerateEpochID(), 10),
+	}
+
+	_, err := ig.makeIGraphQLRequest(ctx, "IGRemoveGroupAvatar", "xig_direct_remove_thread_image", igVariables)
+	if err != nil {
+		return fmt.Errorf("failed to remove group avatar: %w", err)
+	}
+
+	return nil
+}
+
+func (ig *InstagramMethods) buildAndroidHeaders() http.Header {
+	h := http.Header{}
+	h.Set("authorization", ig.client.GetRUploadToken())
+	h.Set("user-agent", useragent.AndroidUserAgent)
+	h.Set("ig-intended-user-id", strconv.FormatInt(ig.client.cookies.GetUserID(), 10))
+	h.Set("ig-u-ds-user-id", strconv.FormatInt(ig.client.cookies.GetUserID(), 10))
+	h.Set("x-mid", ig.client.cookies.Get(cookies.IGCookieMachineID))
+	h.Set("x-ig-app-id", useragent.IGAndroidAppID)
+	return h
+}
+
+func (ig *InstagramMethods) makeIGraphQLRequest(ctx context.Context, docName, rootFieldName string, variables interface{}) ([]byte, error) {
+	graphQLDoc, ok := graphql.GraphQLDocs[docName]
+	if !ok {
+		return nil, fmt.Errorf("graphql doc %s not found", docName)
+	}
+	h := ig.buildAndroidHeaders()
+	h.Set("x-fb-friendly-name", graphQLDoc.FriendlyName)
+	if rootFieldName != "" {
+		h.Set("x-root-field-name", rootFieldName)
+	}
+	h.Set("x-graphql-client-library", "pando")
+	h.Set("x-fb-http-engine", "Tigon/MNS/TCP")
+
+	graphQLUrl := ig.client.GetEndpoint("i_graphql")
+
+	vBytes, err := json.Marshal(variables)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := &HttpQuery{
+		Method:                           "post",
+		Pretty:                           "false",
+		Format:                           "json",
+		ServerTimestamps:                 "true",
+		Locale:                           "user",
+		FbAPIReqFriendlyName:             graphQLDoc.FriendlyName,
+		ClientDocID:                      graphQLDoc.ClientDocID,
+		EnableCanonicalNaming:            "true",
+		EnableCanonicalVariableOverrides: "true",
+		EnableCanonicalNamingAmbiguousTypePrefixing: "true",
+		Variables: string(vBytes),
+	}
+
+	form, err := query.Values(payload)
+	if err != nil {
+		return nil, err
+	}
+	payloadBytes := []byte(form.Encode())
+
+	resp, respBody, err := ig.client.MakeRequest(ctx, graphQLUrl, "POST", h, payloadBytes, types.FORM)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
+		return nil, fmt.Errorf("bad status code %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	return respBody, nil
 }

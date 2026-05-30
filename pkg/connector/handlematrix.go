@@ -17,6 +17,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -29,15 +30,16 @@ import (
 )
 
 var (
-	_ bridgev2.EditHandlingNetworkAPI        = (*MetaClient)(nil)
-	_ bridgev2.ReactionHandlingNetworkAPI    = (*MetaClient)(nil)
-	_ bridgev2.RedactionHandlingNetworkAPI   = (*MetaClient)(nil)
-	_ bridgev2.ReadReceiptHandlingNetworkAPI = (*MetaClient)(nil)
-	_ bridgev2.ChatViewingNetworkAPI         = (*MetaClient)(nil)
-	_ bridgev2.TypingHandlingNetworkAPI      = (*MetaClient)(nil)
-	_ bridgev2.DeleteChatHandlingNetworkAPI  = (*MetaClient)(nil)
-	_ bridgev2.RoomNameHandlingNetworkAPI    = (*MetaClient)(nil)
-	_ bridgev2.RoomAvatarHandlingNetworkAPI  = (*MetaClient)(nil)
+	_ bridgev2.EditHandlingNetworkAPI            = (*MetaClient)(nil)
+	_ bridgev2.ReactionHandlingNetworkAPI        = (*MetaClient)(nil)
+	_ bridgev2.RedactionHandlingNetworkAPI       = (*MetaClient)(nil)
+	_ bridgev2.ReadReceiptHandlingNetworkAPI     = (*MetaClient)(nil)
+	_ bridgev2.ChatViewingNetworkAPI             = (*MetaClient)(nil)
+	_ bridgev2.TypingHandlingNetworkAPI          = (*MetaClient)(nil)
+	_ bridgev2.MessageRequestAcceptingNetworkAPI = (*MetaClient)(nil)
+	_ bridgev2.DeleteChatHandlingNetworkAPI      = (*MetaClient)(nil)
+	_ bridgev2.RoomNameHandlingNetworkAPI        = (*MetaClient)(nil)
+	_ bridgev2.RoomAvatarHandlingNetworkAPI      = (*MetaClient)(nil)
 )
 
 var _ bridgev2.TransactionIDGeneratingNetwork = (*MetaConnector)(nil)
@@ -120,6 +122,17 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 				go m.FullReconnect()
 			}
 			return nil, err
+		} else if errors.Is(err, messagix.ErrConsentRequired) {
+			code := IGConsentRequired
+			if m.LoginMeta.Platform.IsMessenger() {
+				code = FBConsentRequired
+			}
+			m.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateBadCredentials,
+				Error:      code,
+				UserAction: status.UserActionRestart,
+			})
+			return nil, err
 		} else if err != nil {
 			return nil, fmt.Errorf("failed to convert message: %w", err)
 		}
@@ -160,25 +173,23 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 				}
 			}
 			if len(msgID) == 0 {
+				log.Warn().Any("response", resp).Msg("Message send response didn't include message ID")
 				for _, failed := range resp.LSMarkOptimisticMessageFailed {
-					if failed.OTID == otidStr {
-						log.Warn().Str("message", failed.Message).Msg("Sending message failed (optimistic)")
-						return nil, fmt.Errorf("%w: %s", ErrServerRejectedMessage, failed.Message)
-					}
+					log.Warn().Str("message", failed.Message).Msg("Sending message failed (optimistic)")
+					return nil, fmt.Errorf("%w: %s", ErrServerRejectedMessage, failed.Message)
 				}
 				for _, failed := range resp.LSHandleFailedTask {
-					if failed.OTID == otidStr {
-						log.Warn().Str("message", failed.Message).Msg("Sending message failed (task)")
-						return nil, fmt.Errorf("%w: %s", ErrServerRejectedMessage, failed.Message)
-					}
+					log.Warn().Str("message", failed.Message).Msg("Sending message failed (task)")
+					return nil, fmt.Errorf("%w: %s", ErrServerRejectedMessage, failed.Message)
 				}
-				log.Warn().Msg("Message send response didn't include message ID")
+				return nil, fmt.Errorf("%w: message send response didn't include message ID", ErrServerRejectedMessage)
 			}
 		}
 		var parsedTSTime time.Time
 		parsedTS, err := methods.ParseMessageID(msgID)
 		if err != nil {
 			log.Warn().Err(err).Str("message_id", msgID).Msg("Failed to parse message ID")
+			return nil, fmt.Errorf("%w: failed to parse message ID: %v", ErrServerRejectedMessage, err)
 		} else {
 			parsedTSTime = time.UnixMilli(parsedTS)
 			if parsedTSTime.Before(time.Now().Add(-1 * time.Hour)) {
@@ -680,6 +691,27 @@ func (t *MetaClient) HandleMatrixDeleteChat(ctx context.Context, chat *bridgev2.
 	return fmt.Errorf("unknown platform for deleting chat: %v", platform)
 }
 
+func (m *MetaClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg *bridgev2.MatrixAcceptMessageRequest) error {
+	threadID := metaid.ParseFBPortalID(msg.Portal.ID)
+	platform := m.LoginMeta.Platform
+
+	zerolog.Ctx(ctx).Info().
+		Int64("thread_id", threadID).
+		Any("platform", platform).
+		Bool("implicit", msg.Content != nil && msg.Content.IsImplicit).
+		Msg("Accepting message request")
+
+	if platform.IsInstagram() {
+		return m.Client.Instagram.AcceptMessageRequest(ctx, strconv.FormatInt(threadID, 10))
+	}
+
+	return bridgev2.WrapErrorInStatus(fmt.Errorf("accepting message requests is not implemented for %v", platform)).
+		WithIsCertain(true).
+		WithErrorAsMessage().
+		WithSendNotice(false).
+		WithErrorReason(event.MessageStatusUnsupported)
+}
+
 func (m *MetaClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
 	if msg.Portal.RoomType == database.RoomTypeDM {
 		return false, fmt.Errorf("renaming not supported in DMs")
@@ -710,11 +742,25 @@ func (m *MetaClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.M
 	if msg.Portal.RoomType == database.RoomTypeDM {
 		return false, fmt.Errorf("changing avatar not supported in DMs")
 	}
-	if m.LoginMeta.Platform == types.Instagram {
-		// TODO: implement Instagram avatar changing. IG Web doesn't support this.
-		return false, fmt.Errorf("changing avatar not supported on Instagram")
-	}
 	threadID := metaid.ParseFBPortalID(msg.Portal.ID)
+	if m.LoginMeta.Platform == types.Instagram {
+		if msg.Content.URL == "" {
+			err := m.Client.Instagram.RemoveGroupAvatar(ctx, strconv.FormatInt(threadID, 10))
+			if err != nil {
+				return false, fmt.Errorf("failed to remove Instagram avatar: %w", err)
+			}
+			return true, nil
+		}
+		data, err := m.Main.Bridge.Bot.DownloadMedia(ctx, msg.Content.URL, nil)
+		if err != nil {
+			return false, fmt.Errorf("failed to download avatar: %w", err)
+		}
+		err = m.Client.Instagram.EditGroupAvatar(ctx, strconv.FormatInt(threadID, 10), data)
+		if err != nil {
+			return false, fmt.Errorf("failed to set Instagram avatar: %w", err)
+		}
+		return true, nil
+	}
 	var imageID int64
 	if msg.Content.URL == "" {
 		// TODO: handle removing avatar. Messenger web doesn't have a remove option?

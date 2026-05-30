@@ -13,10 +13,6 @@ allow_messenger_com_on_fb: false
 # Explicit list of allowed login methods. Overrides other login method options if non-empty.
 allowed_modes: []
 
-# When in Instagram mode, should the bridge connect to WhatsApp servers for encrypted chats?
-# In FB/Messenger mode encryption is always enabled, this option only affects Instagram mode.
-ig_e2ee: false
-
 # Displayname template for FB/IG users. Available variables:
 #  .DisplayName - The display name set by the user.
 #  .Username - The username set by the user.
@@ -54,6 +50,8 @@ send_presence_on_typing: false
 receive_instagram_typing_indicators: true
 # Should view-once messages be disabled entirely?
 disable_view_once: false
+# Should FB marketplace chats have a separate space inside the main Facebook space?
+marketplace_space: true
 
 # Thread backfill settings for syncing older conversations
 thread_backfill:

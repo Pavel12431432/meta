@@ -74,9 +74,9 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 					break
 				}
 			}
-			globals[id] = BloksLiteralOf(item.Info.Initial)
+			globals[id] = BloksLiteralFromJavaScript(item.Info.Initial)
 		case "ls":
-			locals[id] = BloksLiteralOf(item.Info.Initial)
+			locals[id] = BloksLiteralFromJavaScript(item.Info.Initial)
 		default:
 			return nil, fmt.Errorf("unexpected var type %s", item.Type)
 		}
@@ -359,6 +359,32 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return first, nil
 		}
 		return i.Evaluate(ctx, &call.Args[1])
+	case "bk.action.bool.And":
+		first, err := i.Evaluate(ctx, &call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		if !first.IsTruthy() {
+			return first, nil
+		}
+		return i.Evaluate(ctx, &call.Args[1])
+	case "bk.action.core.Let":
+		// Lazy-init: return arg0 if non-null, else apply the FuncConst in arg1.
+		current, err := i.Evaluate(ctx, &call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		if current.IsTruthy() {
+			return current, nil
+		}
+		init, err := evalAs[*BloksLambda](ctx, i, &call.Args[1], "let.init")
+		if err != nil {
+			return nil, err
+		}
+		newArgs := make([]*BloksScriptLiteral, maxInterpArgs)
+		copy(newArgs, init.BoundArgs)
+		ctx = context.WithValue(ctx, interpCtxArgs, newArgs)
+		return i.Evaluate(ctx, init.Body)
 	case "bk.action.bloks.GetVariable2", "bk.action.bloks.GetVariableWithScope":
 		// The second argument to the WithScope variant is an integer that may specify
 		// whether to get a local or global variable. For now, ignore.
@@ -431,16 +457,26 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		return BloksLiteralOf(first.Value() == second.Value()), nil
-	case "bk.action.f32.Lt":
-		first, err := evalAs[int64](ctx, i, &call.Args[0], "lt")
+	case "bk.action.f32.Lt", "bk.action.i64.Lt":
+		first, err := evalAs[int64](ctx, i, &call.Args[0], "lt lhs")
 		if err != nil {
 			return nil, err
 		}
-		second, err := evalAs[int64](ctx, i, &call.Args[1], "lt")
+		second, err := evalAs[int64](ctx, i, &call.Args[1], "lt rhs")
 		if err != nil {
 			return nil, err
 		}
 		return BloksLiteralOf(first < second), nil
+	case "bk.action.f32.Gt", "bk.action.i64.Gt":
+		first, err := evalAs[int64](ctx, i, &call.Args[0], "gt lhs")
+		if err != nil {
+			return nil, err
+		}
+		second, err := evalAs[int64](ctx, i, &call.Args[1], "gt rhs")
+		if err != nil {
+			return nil, err
+		}
+		return BloksLiteralOf(first > second), nil
 	case "bk.action.f32.Const":
 		return i.Evaluate(ctx, &call.Args[0])
 	case "bk.action.bloks.GetScript":
@@ -585,6 +621,12 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		}
 		dict[key] = val
 		return BloksNothing, nil
+	case "bk.action.array.Length":
+		arr, err := evalAs[[]*BloksScriptLiteral](ctx, i, &call.Args[0], "array.length")
+		if err != nil {
+			return nil, err
+		}
+		return BloksLiteralOf(int64(len(arr))), nil
 	case "ig.action.IsDarkModeEnabled":
 		return BloksLiteralOf(false), nil
 	case "bk.action.mins.InByVal":
@@ -651,7 +693,7 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if !ok {
 			return nil, fmt.Errorf("reading from non-ref %T", call.Args[0].BloksScriptNodeContent)
 		}
-		if ref.Function != "bk.action.bloks.GetVariable2" {
+		if ref.Function != "bk.action.bloks.GetVariable2" && ref.Function != "bk.action.bloks.GetVariableWithScope" {
 			return nil, fmt.Errorf("reading from non-ref funcall %s", ref.Function)
 		}
 		varname, err := evalAs[string](ctx, i, &ref.Args[0], "ref.read")
@@ -666,10 +708,10 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 	case "bk.action.ref.Write":
 		ref, ok := call.Args[0].BloksScriptNodeContent.(*BloksScriptFuncall)
 		if !ok {
-			return nil, fmt.Errorf("reading from non-ref %T", call.Args[0].BloksScriptNodeContent)
+			return nil, fmt.Errorf("reading from non-ref %T (for write)", call.Args[0].BloksScriptNodeContent)
 		}
-		if ref.Function != "bk.action.bloks.GetVariable2" {
-			return nil, fmt.Errorf("reading from non-ref funcall %s", ref.Function)
+		if ref.Function != "bk.action.bloks.GetVariable2" && ref.Function != "bk.action.bloks.GetVariableWithScope" {
+			return nil, fmt.Errorf("reading from non-ref funcall %s (for write)", ref.Function)
 		}
 		varname, err := evalAs[string](ctx, i, &ref.Args[0], "ref.read")
 		if err != nil {
@@ -988,8 +1030,13 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		return BloksNothing, i.Bridge.OpenURL(url)
+	case "bk.action.caa.GenerateUUID":
+		// This may be wrong, just guessed the implementation based on the function name, it seems to work
+		return BloksLiteralOf(uuid.New().String()), nil
 	case
 		"bk.action.animated.Start",
+		"bk.action.animated.Build",
+		"bk.action.animated.StartToken",
 		"bk.action.logging.LogEvent",
 		"bk.action.LogFlytrapData",
 		"bk.action.qpl.MarkerStartV2",
@@ -1004,7 +1051,8 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		"bk.action.caa.reg.SaveCachedInfo",
 		"bk.action.textinput.SetTextV2",
 		"bk.action.caa.reg.SaveMachineID",
-		"bk.action.caa.ShowLoggedInResetPassword":
+		"bk.action.caa.ShowLoggedInResetPassword",
+		"bk.fx.action.FetchAllAvailableNativeAuthDataForCaller":
 		return BloksNothing, nil
 	}
 	return nil, fmt.Errorf("unimplemented function %s (%d args)", call.Function, len(call.Args))

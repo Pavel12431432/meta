@@ -59,8 +59,9 @@ type VerifyThreadExistsEvent struct {
 }
 
 var (
-	_ bridgev2.RemoteChatResyncWithInfo       = (*VerifyThreadExistsEvent)(nil)
-	_ bridgev2.RemoteEventThatMayCreatePortal = (*VerifyThreadExistsEvent)(nil)
+	_ bridgev2.RemoteChatResyncWithInfo               = (*VerifyThreadExistsEvent)(nil)
+	_ bridgev2.RemoteEventThatMayCreatePortal         = (*VerifyThreadExistsEvent)(nil)
+	_ bridgev2.RemoteEventWithUncertainPortalReceiver = (*VerifyThreadExistsEvent)(nil)
 )
 
 func (evt *VerifyThreadExistsEvent) GetType() bridgev2.RemoteEventType {
@@ -68,11 +69,15 @@ func (evt *VerifyThreadExistsEvent) GetType() bridgev2.RemoteEventType {
 }
 
 func (evt *VerifyThreadExistsEvent) ShouldCreatePortal() bool {
-	return evt.FolderName != folderPending && evt.FolderName != folderSpam
+	return evt.FolderName != folderSpam
 }
 
 func (evt *VerifyThreadExistsEvent) GetPortalKey() networkid.PortalKey {
 	return evt.m.makeFBPortalKey(evt.ThreadKey, evt.ThreadType)
+}
+
+func (evt *VerifyThreadExistsEvent) PortalReceiverIsUncertain() bool {
+	return evt.ThreadType == table.UNKNOWN_THREAD_TYPE
 }
 
 func (evt *VerifyThreadExistsEvent) AddLogContext(c zerolog.Context) zerolog.Context {
@@ -87,7 +92,7 @@ func (evt *VerifyThreadExistsEvent) GetSender() bridgev2.EventSender {
 }
 
 func (evt *VerifyThreadExistsEvent) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	if portal.MXID == "" {
+	if portal.MXID == "" && evt.ThreadType != table.FOLDER {
 		if portal.Metadata.(*metaid.PortalMetadata).FetchAttempted.Swap(true) {
 			zerolog.Ctx(ctx).Warn().Msg("Not resending create request for thread that was already requested")
 			return nil, fmt.Errorf("thread resync was already requested")
@@ -107,7 +112,9 @@ func (evt *VerifyThreadExistsEvent) GetChatInfo(ctx context.Context, portal *bri
 			zerolog.Ctx(ctx).Trace().Any("response", resp).Msg("Requested full thread info")
 		}
 	}
-	return evt.m.makeMinimalChatInfo(evt.ThreadKey, evt.ThreadType), nil
+	chatInfo := evt.m.makeMinimalChatInfo(evt.ThreadKey, evt.ThreadType, evt.ParentThreadKey)
+	chatInfo.MessageRequest = ptr.Ptr(evt.FolderName == folderPending)
+	return chatInfo, nil
 }
 
 type FBMessageEvent struct {
@@ -606,6 +613,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 
 type FBChatResync struct {
 	Raw       *table.LSDeleteThenInsertThread
+	Update    *table.LSUpdateOrInsertThread
 	PortalKey networkid.PortalKey
 	Info      *bridgev2.ChatInfo
 	Members   map[int64]bridgev2.ChatMember
@@ -613,13 +621,16 @@ type FBChatResync struct {
 	UpsertID  int64
 	m         *MetaClient
 
+	UncertainReceiver bool
+
 	filled bool
 }
 
 var (
-	_ bridgev2.RemoteChatResyncWithInfo       = (*FBChatResync)(nil)
-	_ bridgev2.RemoteEventThatMayCreatePortal = (*FBChatResync)(nil)
-	_ bridgev2.RemoteChatResyncBackfillBundle = (*FBChatResync)(nil)
+	_ bridgev2.RemoteChatResyncWithInfo               = (*FBChatResync)(nil)
+	_ bridgev2.RemoteEventThatMayCreatePortal         = (*FBChatResync)(nil)
+	_ bridgev2.RemoteChatResyncBackfillBundle         = (*FBChatResync)(nil)
+	_ bridgev2.RemoteEventWithUncertainPortalReceiver = (*FBChatResync)(nil)
 )
 
 func (r *FBChatResync) GetType() bridgev2.RemoteEventType {
@@ -630,27 +641,55 @@ func (r *FBChatResync) GetPortalKey() networkid.PortalKey {
 	return r.PortalKey
 }
 
+func (r *FBChatResync) PortalReceiverIsUncertain() bool {
+	return r.UncertainReceiver
+}
+
 func (r *FBChatResync) ShouldCreatePortal() bool {
-	if r.Raw == nil {
+	if r.Raw != nil && r.Raw.FolderName == folderSpam {
+		return false
+	} else if r.Update != nil && r.Update.FolderName == folderSpam {
+		return false
+	} else if r.Raw == nil && r.Update == nil {
+		// Backfill-only resyncs don't carry folder metadata, so they can't
+		// reliably decide portal creation here.
 		return false
 	}
-	return r.Raw.FolderName != folderPending && r.Raw.FolderName != folderSpam
+	if r.Info != nil && r.Info.MessageRequest != nil && *r.Info.MessageRequest {
+		return true
+	}
+	if r.Raw != nil {
+		return r.Raw.FolderName != folderPending
+	}
+	return r.Update.FolderName != folderPending
 }
 
 func (r *FBChatResync) AddLogContext(c zerolog.Context) zerolog.Context {
 	if r.UpsertID != 0 {
 		c = c.Int64("global_upsert_counter", r.UpsertID)
 	}
-	if r.Raw == nil {
-		return c
+	var threadID int64
+	var threadType table.ThreadType
+	var threadFolder string
+	if r.Raw != nil {
+		threadID = r.Raw.ThreadKey
+		threadType = r.Raw.ThreadType
+		threadFolder = r.Raw.FolderName
+	} else if r.Update != nil {
+		threadID = r.Update.ThreadKey
+		threadType = r.Update.ThreadType
+		threadFolder = r.Update.FolderName
+	} else {
+		threadID = metaid.ParseFBPortalID(r.PortalKey.ID)
+		threadFolder = "unknown"
 	}
 	c = c.
-		Int64("thread_id", r.Raw.ThreadKey).
-		Int("thread_type", int(r.Raw.ThreadType)).
+		Int64("thread_id", threadID).
+		Int("thread_type", int(threadType)).
 		Dict("debug_info", zerolog.Dict().
-			Str("thread_folder", r.Raw.FolderName).
-			Int64("ig_folder", r.Raw.IgFolder).
-			Int64("group_notification_settings", r.Raw.GroupNotificationSettings))
+			Str("thread_folder", threadFolder).
+			Int64("ig_folder", r.getIGFolder()).
+			Int64("group_notification_settings", r.getGroupNotificationSettings()))
 	return c
 }
 
@@ -659,7 +698,7 @@ func (r *FBChatResync) GetSender() bridgev2.EventSender {
 }
 
 func (r *FBChatResync) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	if r.Raw == nil {
+	if r.Info == nil {
 		return nil, nil
 	}
 	if len(r.Members) > 0 && !r.filled {
@@ -692,10 +731,11 @@ func (r *FBChatResync) GetChatInfo(ctx context.Context, portal *bridgev2.Portal)
 func (r *FBChatResync) CheckNeedsBackfill(ctx context.Context, lastMessage *database.Message) (bool, error) {
 	// Check for forward backfill if we're handling a remote update, we need to fill any gap between
 	// the last message we know of and the last activity timestamp specified on the thread.
-	if r.Backfill == nil && r.Raw != nil && lastMessage != nil && r.Raw.LastActivityTimestampMs > lastMessage.Timestamp.UnixMilli() {
+	lastActivity := r.getLastActivityTimestampMs()
+	if r.Backfill == nil && lastActivity != 0 && lastMessage != nil && lastActivity > lastMessage.Timestamp.UnixMilli() {
 		zerolog.Ctx(ctx).Debug().
 			Int64("last_message_ts", lastMessage.Timestamp.UnixMilli()).
-			Int64("thread_last_activity_ts", r.Raw.LastActivityTimestampMs).
+			Int64("thread_last_activity_ts", lastActivity).
 			Msg("Thread has newer activity than last known message, triggering forward backfill")
 		return true, nil
 	}
@@ -720,4 +760,66 @@ func (r *FBChatResync) CheckNeedsBackfill(ctx context.Context, lastMessage *data
 
 func (r *FBChatResync) GetBundledBackfillData() any {
 	return r.Backfill
+}
+
+func (r *FBChatResync) getLastActivityTimestampMs() int64 {
+	if r.Raw != nil {
+		return r.Raw.LastActivityTimestampMs
+	} else if r.Update != nil {
+		return r.Update.LastActivityTimestampMs
+	}
+	return 0
+}
+
+func (r *FBChatResync) getIGFolder() int64 {
+	if r.Raw != nil {
+		return r.Raw.IgFolder
+	} else if r.Update != nil {
+		return r.Update.IgFolder
+	}
+	return 0
+}
+
+func (r *FBChatResync) getGroupNotificationSettings() int64 {
+	if r.Raw != nil {
+		return r.Raw.GroupNotificationSettings
+	} else if r.Update != nil {
+		return r.Update.GroupNotificationSettings
+	}
+	return 0
+}
+
+type FBFolderResync struct {
+	PortalKey      networkid.PortalKey
+	LSUpsertFolder *table.LSUpsertFolder
+	m              *MetaClient
+}
+
+var (
+	_ bridgev2.RemoteChatResyncWithInfo       = (*FBFolderResync)(nil)
+	_ bridgev2.RemoteEventThatMayCreatePortal = (*FBFolderResync)(nil)
+)
+
+func (f *FBFolderResync) GetType() bridgev2.RemoteEventType {
+	return bridgev2.RemoteEventChatResync
+}
+
+func (f *FBFolderResync) GetPortalKey() networkid.PortalKey {
+	return f.PortalKey
+}
+
+func (f *FBFolderResync) ShouldCreatePortal() bool {
+	return true
+}
+
+func (f *FBFolderResync) AddLogContext(c zerolog.Context) zerolog.Context {
+	return c.Int64("folder_thread_id", f.LSUpsertFolder.ThreadKey)
+}
+
+func (f *FBFolderResync) GetSender() bridgev2.EventSender {
+	return bridgev2.EventSender{}
+}
+
+func (f *FBFolderResync) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	return f.m.wrapFolderInfo(f.LSUpsertFolder), nil
 }

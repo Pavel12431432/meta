@@ -603,6 +603,10 @@ type LSDeleteThenInsertMessageRequest struct {
 	Unrecognized map[int]any `json:",omitempty"`
 }
 
+func (ls *LSDeleteThenInsertMessageRequest) GetThreadKey() int64 {
+	return ls.ThreadKey
+}
+
 type LSMarkOptimisticMessageFailed struct {
 	OTID    string `index:"0" json:",omitempty"`
 	Message string `index:"1" json:",omitempty"`
@@ -622,6 +626,21 @@ type LSUpdateSubscriptErrorMessage struct {
 	ThreadKey int64  `index:"0" json:",omitempty"`
 	OTID      string `index:"1" json:",omitempty"`
 	Message   string `index:"2" json:",omitempty"`
+
+	Unrecognized map[int]any `json:",omitempty"`
+}
+
+type LSIssueNewError struct {
+	TaskID       int64  `index:"0" json:",omitempty"`
+	ErrorCode    int64  `index:"1" json:",omitempty"`
+	ErrorTitle   string `index:"2" json:",omitempty"`
+	ErrorMessage string `index:"3" json:",omitempty"`
+
+	Unrecognized map[int]any `json:",omitempty"`
+}
+
+type LSRemoveOptimisticGroupThread struct {
+	ThreadKey int64 `index:"0" json:",omitempty"`
 
 	Unrecognized map[int]any `json:",omitempty"`
 }
