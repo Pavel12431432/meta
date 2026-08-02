@@ -53,12 +53,15 @@ type IGClient struct {
 	catchingUpTo int64
 
 	pendingGroupCreations *exsync.Set[string]
-	stopConnectAttempt    atomic.Pointer[context.CancelFunc]
-	stopChatBackfill      atomic.Pointer[context.CancelFunc]
-	chatBackfillLock      sync.Mutex
-	mailboxProcessed      atomic.Bool
-	waitMailboxProcessed  chan struct{}
-	permanentErrored      atomic.Bool
+	// messageTextCache remembers the text of incoming messages so that deletes can be
+	// rendered as strikethrough edits instead of removing the message entirely.
+	messageTextCache     *exsync.Map[string, string]
+	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
+	stopChatBackfill     atomic.Pointer[context.CancelFunc]
+	chatBackfillLock     sync.Mutex
+	mailboxProcessed     atomic.Bool
+	waitMailboxProcessed chan struct{}
+	permanentErrored     atomic.Bool
 }
 
 func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
@@ -70,6 +73,7 @@ func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		caughtUp:  exsync.NewEvent(),
 
 		pendingGroupCreations: exsync.NewSet[string](),
+		messageTextCache:      exsync.NewMap[string, string](),
 	}
 	c.mailboxProcessed.Store(true)
 	login.Client = c

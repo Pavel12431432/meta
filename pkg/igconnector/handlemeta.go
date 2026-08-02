@@ -289,7 +289,7 @@ func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) error 
 	case *slidetypes.DeleteReactionEvent:
 		res = ic.handleReactionDelete(ctx, portalKey, evt)
 	case *slidetypes.DeleteMessageEvent:
-		res = ic.handleMessageDelete(portalKey, evt.MessageID)
+		res = ic.handleMessageDelete(ctx, portalKey, evt.MessageID)
 	case *slidetypes.DeleteThreadEvent:
 		res = ic.handleThreadDelete(portalKey)
 	case *slidetypes.PinThreadEvent:
@@ -349,6 +349,11 @@ func (ic *IGClient) makeMessageEventMeta(portalKey networkid.PortalKey, msg *sli
 func (ic *IGClient) handleMessage(portalKey networkid.PortalKey, msg *slidetypes.Message) bridgev2.EventHandlingResult {
 	msgID := metaid.MakeFBMessageID(msg.ID)
 	ic.updateGhostFromEvent(msg.Sender)
+	// Remember the text so a later delete can be rendered as a strikethrough edit
+	// instead of removing the message. See handleMessageDelete.
+	if msg.TextBody != "" {
+		ic.messageTextCache.Set(msg.ID, msg.TextBody)
+	}
 	return ic.UserLogin.QueueRemoteEvent(&simplevent.Message[*slidetypes.Message]{
 		EventMeta: ic.makeMessageEventMeta(portalKey, msg, bridgev2.RemoteEventMessage),
 		//TransactionID: msg.OfflineThreadingID,
@@ -458,15 +463,8 @@ func (ic *IGClient) handleReactionDelete(ctx context.Context, portalKey networki
 	})
 }
 
-func (ic *IGClient) handleMessageDelete(portalKey networkid.PortalKey, id string) bridgev2.EventHandlingResult {
-	return ic.UserLogin.QueueRemoteEvent(&simplevent.MessageRemove{
-		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventMessageRemove,
-			PortalKey: portalKey,
-		},
-		TargetMessage: metaid.MakeFBMessageID(id),
-	})
-}
+// handleMessageDelete lives in mod_deleteasedit.go (personal mod: deleted messages
+// are rewritten as strikethrough edits instead of being removed).
 
 func (ic *IGClient) handleThreadDelete(portalKey networkid.PortalKey) bridgev2.EventHandlingResult {
 	return ic.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{
