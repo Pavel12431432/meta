@@ -134,9 +134,9 @@ func (mc *MessageConverter) fetchXMA(ctx context.Context, xma *slidetypes.XMACon
 		return basePart
 	}
 	if strings.HasPrefix(targetURL.Path, "/stories/") && isNumeric(path.Base(targetURL.Path)) {
-		return mc.fetchXMAStory(ctx, targetURL, basePart)
+		return mc.fetchXMAStory(ctx, xma, targetURL, basePart)
 	} else if targetIDInt, err := strconv.ParseInt(xma.TargetID, 10, 64); err == nil {
-		return mc.fetchXMAMedia(ctx, targetURL, targetIDInt, basePart)
+		return mc.fetchXMAMedia(ctx, xma, targetURL, targetIDInt, basePart)
 	}
 	basePart.Extra["fi.mau.instagram.xma_fetch_status"] = "unrecognized type"
 	return basePart
@@ -144,6 +144,7 @@ func (mc *MessageConverter) fetchXMA(ctx context.Context, xma *slidetypes.XMACon
 
 func (mc *MessageConverter) fetchXMAStory(
 	ctx context.Context,
+	xma *slidetypes.XMAContent,
 	targetURL *url.URL,
 	basePart *bridgev2.ConvertedMessagePart,
 ) *bridgev2.ConvertedMessagePart {
@@ -179,7 +180,7 @@ func (mc *MessageConverter) fetchXMAStory(
 		basePart.Extra["fi.mau.instagram.xma_fetch_status"] = "item not found in response"
 		return basePart
 	}
-	return mc.wrapXMAItem(ctx, &targetItem.Items, basePart, &mediadl.MediaRefreshMeta{
+	return mc.wrapXMAItem(ctx, xma, &targetItem.Items, basePart, &mediadl.MediaRefreshMeta{
 		StoryMediaID: mediaID,
 		StoryReelID:  reelID,
 	})
@@ -189,6 +190,7 @@ var mediaShortcodeRegex = regexp.MustCompile(`/(?:reel|p)/([a-zA-Z0-9_-]+)/?`)
 
 func (mc *MessageConverter) fetchXMAMedia(
 	ctx context.Context,
+	xma *slidetypes.XMAContent,
 	targetURL *url.URL,
 	targetID int64,
 	basePart *bridgev2.ConvertedMessagePart,
@@ -219,7 +221,7 @@ func (mc *MessageConverter) fetchXMAMedia(
 			}
 		}
 	}
-	return mc.wrapXMAItem(ctx, targetItem, basePart, &mediadl.MediaRefreshMeta{
+	return mc.wrapXMAItem(ctx, xma, targetItem, basePart, &mediadl.MediaRefreshMeta{
 		XMATargetID:     targetID,
 		XMAShortcode:    mediaShortcode,
 		CarouselMediaID: carouselMediaID,
@@ -228,6 +230,7 @@ func (mc *MessageConverter) fetchXMAMedia(
 
 func (mc *MessageConverter) wrapXMAItem(
 	ctx context.Context,
+	xma *slidetypes.XMAContent,
 	targetItem *responses.Items,
 	basePart *bridgev2.ConvertedMessagePart,
 	refreshMeta *mediadl.MediaRefreshMeta,
@@ -267,10 +270,20 @@ func (mc *MessageConverter) wrapXMAItem(
 		return basePart
 	}
 	part.Content.EnsureHasHTML()
+	externalURL, _ := basePart.Extra["external_url"].(string)
 	part.Extra["external_url"] = basePart.Extra["external_url"]
 	part.Content.Body = basePart.Content.Body
 	part.Content.Format = basePart.Content.Format
 	part.Content.FormattedBody = basePart.Content.FormattedBody
+	// Personal mod: re-derive the caption from the fetched item so the part shows
+	// the real post caption plus an "— @user (link)" attribution. See mod_caption.go.
+	if externalURL != "" {
+		part.Extra["com.beeper.instagram_item_username"] = targetItem.User.Username
+		caption := firstNonEmpty(targetItem.Caption.Text, xma.TitleText, xma.SubtitleText)
+		username := firstNonEmpty(targetItem.User.Username, xma.HeaderTitleText)
+		label := postLinkLabel(externalURL, targetItem.ProductType, attachmentType == table.AttachmentTypeVideo)
+		addPostCaptionWithLink(part.Content, caption, username, externalURL, label)
+	}
 	info := part.Content.Info
 	// TODO support thumbnails with direct media
 	if info != nil && part.Content.MsgType == event.MsgVideo && basePart.Content.MsgType == event.MsgImage && !mc.DirectMedia {
