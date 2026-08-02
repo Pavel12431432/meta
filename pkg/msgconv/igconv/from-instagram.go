@@ -129,11 +129,16 @@ func (mc *MessageConverter) ToMatrix(
 		if content.XMATextBody != "" && content.XMA.TargetID == "" {
 			part := mc.wrapText(ctx, content.XMATextBody, msg.Mentions)
 			preview, dbMeta, err := mc.wrapLinkPreview(ctx, content.XMA)
+			var tiktokPart *bridgev2.ConvertedMessagePart
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("Failed to wrap XMA link preview")
 			} else {
 				part.Content.BeeperLinkPreviews = []*event.BeeperLinkPreview{preview}
 				part.DBMetadata = dbMeta
+				// Personal mod: embed shared TikToks as playable video. See mod_tiktok.go.
+				if isTikTokURL(preview.CanonicalURL) {
+					tiktokPart = mc.tiktokVideoPart(ctx, preview.CanonicalURL)
+				}
 			}
 			// Replies to instants don't have any media on web, but do have the quote text
 			if content.XMA.EyebrowText != "" {
@@ -142,6 +147,9 @@ func (mc *MessageConverter) ToMatrix(
 					html.EscapeString(content.XMA.EyebrowText),
 					part.Content.FormattedBody,
 				)
+			}
+			if tiktokPart != nil {
+				cm.Parts = append(cm.Parts, tiktokPart)
 			}
 			cm.Parts = append(cm.Parts, part)
 		} else if xmaPart := mc.wrapXMA(ctx, content.XMA); xmaPart != nil {
