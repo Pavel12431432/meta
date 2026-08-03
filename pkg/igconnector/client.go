@@ -59,7 +59,10 @@ type IGClient struct {
 	messageTextCache *exsync.Map[string, string]
 	// messageMediaCache does the same for media, keeping the picture/video on a
 	// deleted message instead of replacing it with a text placeholder.
-	messageMediaCache    *exsync.Map[string, *event.MessageEventContent]
+	messageMediaCache *exsync.Map[string, *event.MessageEventContent]
+	// deletedMessages lets an in-flight transcription notice that its target was
+	// deleted meanwhile, so it doesn't resurrect the voice note.
+	deletedMessages      *exsync.Set[string]
 	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
 	stopChatBackfill     atomic.Pointer[context.CancelFunc]
 	chatBackfillLock     sync.Mutex
@@ -79,6 +82,7 @@ func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		pendingGroupCreations: exsync.NewSet[string](),
 		messageTextCache:      exsync.NewMap[string, string](),
 		messageMediaCache:     exsync.NewMap[string, *event.MessageEventContent](),
+		deletedMessages:       exsync.NewSet[string](),
 	}
 	c.mailboxProcessed.Store(true)
 	login.Client = c

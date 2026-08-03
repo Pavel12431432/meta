@@ -105,6 +105,9 @@ func (ic *IGClient) handleMessageDelete(ctx context.Context, portalKey networkid
 	msgID := metaid.MakeFBMessageID(id)
 	cachedText, _ := ic.messageTextCache.Pop(id)
 	cachedMedia, _ := ic.messageMediaCache.Pop(id)
+	// Tell any in-flight transcription to stand down: its edit would overwrite the
+	// "[deleted voice note]" marker and bring the message back. See mod_transcribe.go.
+	ic.deletedMessages.Add(id)
 
 	originalMsg, err := ic.Main.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, msgID)
 	if err != nil {

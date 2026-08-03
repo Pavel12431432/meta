@@ -364,6 +364,10 @@ func (ic *IGClient) handleMessage(portalKey networkid.PortalKey, msg *slidetypes
 			// Personal mod: remember media so a later delete can keep the
 			// picture/video rather than replacing it. See mod_deleteasedit.go.
 			ic.cacheMediaForDelete(msg.ID, cm)
+			// Personal mod: transcribe voice notes in the background. Hooked here
+			// rather than in msgconv because backfill shares that path and would
+			// transcribe entire histories. See mod_transcribe.go.
+			ic.maybeTranscribeVoiceNote(portalKey, msgID, msg, cm, intent)
 			return cm, ctx.Err()
 		},
 	})
