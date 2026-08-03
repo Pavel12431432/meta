@@ -34,6 +34,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
+	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
@@ -55,7 +56,10 @@ type IGClient struct {
 	pendingGroupCreations *exsync.Set[string]
 	// messageTextCache remembers the text of incoming messages so that deletes can be
 	// rendered as strikethrough edits instead of removing the message entirely.
-	messageTextCache     *exsync.Map[string, string]
+	messageTextCache *exsync.Map[string, string]
+	// messageMediaCache does the same for media, keeping the picture/video on a
+	// deleted message instead of replacing it with a text placeholder.
+	messageMediaCache    *exsync.Map[string, *event.MessageEventContent]
 	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
 	stopChatBackfill     atomic.Pointer[context.CancelFunc]
 	chatBackfillLock     sync.Mutex
@@ -74,6 +78,7 @@ func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 
 		pendingGroupCreations: exsync.NewSet[string](),
 		messageTextCache:      exsync.NewMap[string, string](),
+		messageMediaCache:     exsync.NewMap[string, *event.MessageEventContent](),
 	}
 	c.mailboxProcessed.Store(true)
 	login.Client = c

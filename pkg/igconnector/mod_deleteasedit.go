@@ -25,6 +25,58 @@ import (
 // media-only messages or messages received before the bridge last restarted.
 const deletedMessagePlaceholder = "[deleted message]"
 
+// mediaMsgTypes are the message types whose media we keep on delete.
+var mediaMsgTypes = map[event.MessageType]string{
+	event.MsgImage: "image",
+	event.MsgVideo: "video",
+	event.MsgAudio: "voice note",
+	event.MsgFile:  "file",
+}
+
+// cacheMediaForDelete stores the converted media content of an incoming message so
+// that a later delete can keep the picture/video instead of dropping it. Only the
+// first media part is kept; text-only messages are handled by messageTextCache.
+func (ic *IGClient) cacheMediaForDelete(msgID string, cm *bridgev2.ConvertedMessage) {
+	if cm == nil {
+		return
+	}
+	for _, part := range cm.Parts {
+		if part == nil || part.Content == nil {
+			continue
+		}
+		if _, ok := mediaMsgTypes[part.Content.MsgType]; ok {
+			ic.messageMediaCache.Set(msgID, part.Content)
+			return
+		}
+	}
+}
+
+// buildDeletedMediaContent keeps the original media and marks it deleted with a
+// caption. In Matrix, a media event's Body doubles as the filename unless FileName
+// is set, so the filename is moved to FileName first and Body becomes the caption.
+// (The old whisper mod got this wrong and welded its text onto the filename.)
+func buildDeletedMediaContent(orig *event.MessageEventContent) *event.MessageEventContent {
+	label := mediaMsgTypes[orig.MsgType]
+	if label == "" {
+		label = "attachment"
+	}
+	fileName := orig.FileName
+	if fileName == "" {
+		fileName = orig.Body
+	}
+	caption := fmt.Sprintf("[deleted %s]", label)
+	return &event.MessageEventContent{
+		MsgType:       orig.MsgType,
+		URL:           orig.URL,
+		File:          orig.File,
+		Info:          orig.Info,
+		FileName:      fileName,
+		Body:          caption,
+		Format:        event.FormatHTML,
+		FormattedBody: fmt.Sprintf("<del>%s</del>", caption),
+	}
+}
+
 // buildDeletedMessageContent renders a deleted message as a strikethrough edit,
 // preserving the original text when it is known.
 //
@@ -52,6 +104,7 @@ func buildDeletedMessageContent(originalText string) *event.MessageEventContent 
 func (ic *IGClient) handleMessageDelete(ctx context.Context, portalKey networkid.PortalKey, id string) bridgev2.EventHandlingResult {
 	msgID := metaid.MakeFBMessageID(id)
 	cachedText, _ := ic.messageTextCache.Pop(id)
+	cachedMedia, _ := ic.messageMediaCache.Pop(id)
 
 	originalMsg, err := ic.Main.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, msgID)
 	if err != nil {
@@ -80,11 +133,15 @@ func (ic *IGClient) handleMessageDelete(ctx context.Context, portalKey networkid
 					Int("existing_count", len(existing)).
 					Msg("Multiple existing messages found for delete event, using the first one")
 			}
+			content := buildDeletedMessageContent(originalText)
+			if cachedMedia != nil {
+				content = buildDeletedMediaContent(cachedMedia)
+			}
 			return &bridgev2.ConvertedEdit{
 				ModifiedParts: []*bridgev2.ConvertedEditPart{{
 					Part:    existing[0],
 					Type:    event.EventMessage,
-					Content: buildDeletedMessageContent(originalText),
+					Content: content,
 				}},
 			}, nil
 		},
