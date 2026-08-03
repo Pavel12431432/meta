@@ -131,6 +131,33 @@ func TestPostLinkLabel(t *testing.T) {
 	}
 }
 
+// Regression: shared stories must NOT get post-style attribution. Observed
+// 2026-08-03, a shared story rendered as "@btvnovinite (reel)", losing
+// upstream's "Shared X's story" wording and mislabelling it.
+func TestIsStoryURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.instagram.com/stories/btvnovinite/3954831982856801418?reel_id=24332099919", true},
+		{"https://www.instagram.com/stories/krisidoncheva/3926096072225397625/", true},
+		{"https://instagram.com/stories/someone/123", true},
+		{"https://www.instagram.com/p/DayFMHYKj3z/", false},
+		{"https://www.instagram.com/reel/ABC/", false},
+		{"https://vm.tiktok.com/ZNR9RhTmV/", false},
+		{"", false},
+		// Must key off the path, not a substring anywhere in the URL.
+		{"https://www.instagram.com/p/ABC/?next=/stories/x", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			if got := isStoryURL(tt.url); got != tt.want {
+				t.Errorf("isStoryURL(%q) = %v, want %v", tt.url, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFirstNonEmpty(t *testing.T) {
 	if got := firstNonEmpty("", "", "third"); got != "third" {
 		t.Errorf("got %q, want %q", got, "third")

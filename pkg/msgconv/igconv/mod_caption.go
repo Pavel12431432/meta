@@ -10,6 +10,7 @@ package igconv
 import (
 	"fmt"
 	"html"
+	"net/url"
 	"strings"
 
 	"maunium.net/go/mautrix/event"
@@ -60,6 +61,16 @@ func postLinkLabel(externalURL, productType string, isVideo bool) string {
 		return "reel"
 	}
 	return "post"
+}
+
+// isStoryURL reports whether an external URL points at a shared story. Mirrors
+// the /stories/ dispatch in fetchXMA.
+func isStoryURL(externalURL string) bool {
+	u, err := url.Parse(externalURL)
+	if err != nil || u == nil {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/stories/")
 }
 
 // firstNonEmpty returns the first non-empty string, or "" if there are none.

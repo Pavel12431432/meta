@@ -277,7 +277,10 @@ func (mc *MessageConverter) wrapXMAItem(
 	part.Content.FormattedBody = basePart.Content.FormattedBody
 	// Personal mod: re-derive the caption from the fetched item so the part shows
 	// the real post caption plus an "— @user (link)" attribution. See mod_caption.go.
-	if externalURL != "" {
+	// Only for posts/reels: the original mod never touched shared stories, and
+	// applying it there loses upstream's "Shared X's story" wording and mislabels
+	// the link as "reel".
+	if externalURL != "" && !isStoryURL(externalURL) {
 		part.Extra["com.beeper.instagram_item_username"] = targetItem.User.Username
 		caption := firstNonEmpty(targetItem.Caption.Text, xma.TitleText, xma.SubtitleText)
 		username := firstNonEmpty(targetItem.User.Username, xma.HeaderTitleText)
