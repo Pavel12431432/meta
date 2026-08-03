@@ -1,9 +1,15 @@
 // Personal mod: transcribe inbound Instagram voice notes.
 //
 // The voice note is bridged immediately; transcription happens in the background
-// and arrives as a follow-up edit that adds the transcript as a Matrix media
-// caption. Nothing here may delay or break message delivery — every failure path
-// logs and returns, leaving the voice note exactly as it was.
+// and arrives afterwards as a separate message replying to the note. Nothing here
+// may delay or break message delivery — every failure path logs and returns,
+// leaving the voice note exactly as it was.
+//
+// Delivery mode is MAUTRIX_TRANSCRIBE_MODE (message|caption|both), default
+// "message". Caption mode was the original design and is kept for completeness,
+// but it is NOT the default: attaching a caption makes clients re-render the
+// voice note as a plain downloadable file instead of a player, and Beeper iOS
+// doesn't display media captions at all. Both were observed on real messages.
 //
 // Kept in its own file to minimise conflicts when merging upstream.
 
@@ -30,12 +36,20 @@ import (
 	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
+	"go.mau.fi/mautrix-meta/pkg/metaid"
 	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
 )
 
 var (
 	transcribeEnvPath = envOr("MAUTRIX_GEMINI_ENV_FILE", "/home/pavel/claude/beeper-transcribe/.env")
 	geminiModel       = envOr("GEMINI_MODEL", "gemini-2.5-flash")
+	// transcriptMode selects how the transcript is delivered:
+	//   "message" — a separate message replying to the voice note (default)
+	//   "caption" — an edit adding the transcript as a caption on the note itself
+	//   "both"    — both of the above
+	// Caption-only renders on Beeper Desktop but NOT on iOS, whose voice-note
+	// player has nowhere to show a caption. Hence the default.
+	transcriptMode = envOr("MAUTRIX_TRANSCRIBE_MODE", "message")
 	// transcribeSem bounds concurrent transcriptions: each holds the audio in
 	// memory and an outbound API call, so a burst of voice notes must not fan out.
 	transcribeSem = make(chan struct{}, 2)
@@ -168,7 +182,7 @@ func (ic *IGClient) maybeTranscribeVoiceNote(
 	// Snapshot the content: handleMessageDelete pops messageMediaCache, so this
 	// must not share that entry.
 	orig := *part.Content
-	go ic.runTranscription(portalKey, msgID, msg.ID, part.ID, cdnURL, &orig, intent)
+	go ic.runTranscription(portalKey, msgID, msg.ID, part.ID, cdnURL, &orig, intent, ic.makeEventSender(msg.SenderFBID))
 }
 
 // runTranscription is the background worker. It never returns an error; every
@@ -181,6 +195,7 @@ func (ic *IGClient) runTranscription(
 	cdnURL string,
 	orig *event.MessageEventContent,
 	intent bridgev2.MatrixAPI,
+	sender bridgev2.EventSender,
 ) {
 	log := ic.UserLogin.Log.With().
 		Str("action", "transcribe voice note").
@@ -251,7 +266,12 @@ func (ic *IGClient) runTranscription(
 	// Release the slot before the edit: queueTranscriptEdit waits for the message
 	// row to appear and shouldn't hold a worker slot while it sleeps.
 	releaseSlot()
-	ic.queueTranscriptEdit(ctx, portalKey, msgID, srcID, partID, orig, transcript)
+	if transcriptMode == "caption" || transcriptMode == "both" {
+		ic.queueTranscriptEdit(ctx, portalKey, msgID, srcID, partID, orig, transcript)
+	}
+	if transcriptMode != "caption" {
+		ic.queueTranscriptMessage(ctx, portalKey, msgID, srcID, sender, transcript)
+	}
 	log.Debug().Int("transcript_len", len(transcript)).Msg("Queued voice note transcript")
 }
 
@@ -285,6 +305,53 @@ func (ic *IGClient) fetchVoiceNoteAudio(
 		return nil, fmt.Errorf("cdn download failed and no Matrix copy available: %w", err)
 	}
 	return intent.DownloadMedia(ctx, orig.URL, orig.File)
+}
+
+// queueTranscriptMessage posts the transcript as its own message replying to the
+// voice note. This is the default because editing a caption onto the note makes
+// clients re-render it as a plain downloadable file instead of a player, and
+// Beeper iOS doesn't show media captions at all.
+func (ic *IGClient) queueTranscriptMessage(
+	ctx context.Context,
+	portalKey networkid.PortalKey,
+	msgID networkid.MessageID,
+	srcID string,
+	sender bridgev2.EventSender,
+	transcript string,
+) {
+	log := zerolog.Ctx(ctx)
+	if ic.deletedMessages.Has(srcID) {
+		log.Debug().Msg("Voice note was deleted while transcribing, dropping transcript")
+		return
+	}
+	transcript = truncateRunes(transcript, maxCaptionRunes)
+	// Derived from the source ID so a redelivery can't post the transcript twice.
+	transcriptID := metaid.MakeFBMessageID(srcID + "-transcript")
+
+	ic.UserLogin.QueueRemoteEvent(&simplevent.Message[string]{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventMessage,
+			PortalKey: portalKey,
+			Sender:    sender,
+		},
+		Data: transcript,
+		ID:   transcriptID,
+		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, transcript string) (*bridgev2.ConvertedMessage, error) {
+			escaped := strings.ReplaceAll(html.EscapeString(transcript), "\n", "<br>")
+			return &bridgev2.ConvertedMessage{
+				ReplyTo: &networkid.MessageOptionalPartID{MessageID: msgID},
+				Parts: []*bridgev2.ConvertedMessagePart{{
+					Type: event.EventMessage,
+					Content: &event.MessageEventContent{
+						MsgType:       event.MsgNotice,
+						Body:          transcriptPrefix + transcript,
+						Format:        event.FormatHTML,
+						FormattedBody: "<em>🎙️</em> " + escaped,
+					},
+				}},
+			}, nil
+		},
+	})
 }
 
 // matchPart finds the stored part with the given ID, so the transcript lands on
