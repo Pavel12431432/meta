@@ -39,8 +39,6 @@ var (
 	// transcribeSem bounds concurrent transcriptions: each holds the audio in
 	// memory and an outbound API call, so a burst of voice notes must not fan out.
 	transcribeSem = make(chan struct{}, 2)
-	// transcribeDisabledOnce keeps the "why is this off" warning to a single line.
-	transcribeDisabledOnce sync.Once
 )
 
 const (
@@ -145,7 +143,7 @@ func (ic *IGClient) maybeTranscribeVoiceNote(
 	// Say why exactly once, otherwise a missing key is an invisible permanent
 	// disable and the feature just looks broken.
 	if loadGeminiAPIKey() == "" {
-		transcribeDisabledOnce.Do(func() {
+		ic.transcribeDisabledOnce.Do(func() {
 			ic.UserLogin.Log.Warn().
 				Str("key_file", transcribeEnvPath).
 				Msg("Voice note transcription disabled: no Gemini API key (set MAUTRIX_GEMINI_API_KEY or GEMINI_API_KEY in the key file)")
@@ -153,7 +151,7 @@ func (ic *IGClient) maybeTranscribeVoiceNote(
 		return
 	}
 	if !ffmpeg.Supported() {
-		transcribeDisabledOnce.Do(func() {
+		ic.transcribeDisabledOnce.Do(func() {
 			ic.UserLogin.Log.Warn().Msg("Voice note transcription disabled: ffmpeg not available")
 		})
 		return

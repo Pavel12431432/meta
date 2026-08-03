@@ -62,13 +62,16 @@ type IGClient struct {
 	messageMediaCache *exsync.Map[string, *event.MessageEventContent]
 	// deletedMessages lets an in-flight transcription notice that its target was
 	// deleted meanwhile, so it doesn't resurrect the voice note.
-	deletedMessages      *exsync.Set[string]
-	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
-	stopChatBackfill     atomic.Pointer[context.CancelFunc]
-	chatBackfillLock     sync.Mutex
-	mailboxProcessed     atomic.Bool
-	waitMailboxProcessed chan struct{}
-	permanentErrored     atomic.Bool
+	deletedMessages *exsync.Set[string]
+	// transcribeDisabledOnce keeps the "transcription is off because X" warning to
+	// one line per login rather than one per process.
+	transcribeDisabledOnce sync.Once
+	stopConnectAttempt     atomic.Pointer[context.CancelFunc]
+	stopChatBackfill       atomic.Pointer[context.CancelFunc]
+	chatBackfillLock       sync.Mutex
+	mailboxProcessed       atomic.Bool
+	waitMailboxProcessed   chan struct{}
+	permanentErrored       atomic.Bool
 }
 
 func (ic *IGConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
